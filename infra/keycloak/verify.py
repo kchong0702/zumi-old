@@ -112,9 +112,12 @@ def _sign_in(email, password):
         .read()
         .decode()
     )
-    action = html.unescape(
-        re.search(r'id="kc-form-login"[^>]*action="([^"]+)"', page, re.DOTALL).group(1)
+    form = re.search(
+        r'"loginAction":\s*"([^"]+)"|id="kc-form-login"[^>]*action="([^"]+)"',
+        page,
+        re.DOTALL,
     )
+    action = html.unescape(form.group(1) or form.group(2))
     try:
         opener.open(
             action,

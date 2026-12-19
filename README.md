@@ -16,6 +16,7 @@ Zumi is a personal assistant that remembers you. This repository is an Nx monore
 - Node 24 and pnpm 11 (`corepack enable`)
 - [uv](https://docs.astral.sh/uv/) for the Python services
 - Docker
+- [mise](https://mise.jdx.dev/) for Java and Maven (`mise install`), which the Keycloak theme's build needs
 
 ## Getting started
 

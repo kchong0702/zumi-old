@@ -64,6 +64,7 @@ services:
       KEYCLOAK_HARNESS_CLIENT_SECRET: "${KEYCLOAK_HARNESS_CLIENT_SECRET:-dev-zumi-harness-secret}"
     volumes:
       - ./infra/keycloak/realm:/opt/keycloak/data/import:ro
+      - ./apps/keycloak-theme/dist_keycloak:/opt/keycloak/providers:ro
     depends_on:
       postgres:
         condition: service_healthy

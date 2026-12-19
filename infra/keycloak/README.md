@@ -1,10 +1,14 @@
 # Keycloak
 
-Keycloak signs Zumi's users in and issues the tokens every service checks. It runs from the root `docker-compose.yaml` and imports the `zumi` realm from `realm/zumi-realm.json` on its first start.
+Keycloak signs Zumi's users in and issues the tokens every service checks. It runs from the root `docker-compose.yaml` and imports the `zumi` realm from `realm/zumi-realm.json` on its first start. Its sign-in pages use the `zumi` login theme from `apps/keycloak-theme`.
 
 ## Running
 
-From the repository root:
+From the repository root, build the login theme first. It needs Java and Maven from `mise.toml`:
+
+```bash
+mise exec -- pnpm nx run keycloak-theme:build
+```
 
 ```bash
 pnpm exec nx run keycloak:up
@@ -14,7 +18,7 @@ pnpm exec nx run keycloak:up
 pnpm exec nx run keycloak:verify
 ```
 
-- `up` starts Postgres and Keycloak and waits until Keycloak is ready. Keycloak listens on `http://localhost:8180`, set by `KEYCLOAK_HOST_PORT`, and keeps its tables in Postgres's `keycloak` schema, which `infra/postgres/init/01-schemas.sql` creates when the Postgres volume is first made.
+- `up` starts Postgres and Keycloak and waits until Keycloak is ready. Keycloak listens on `http://localhost:8180`, set by `KEYCLOAK_HOST_PORT`, and keeps its tables in Postgres's `keycloak` schema, which `infra/postgres/init/01-schemas.sql` creates when the Postgres volume is first made. It loads the theme from `apps/keycloak-theme/dist_keycloak` when it starts. Without that build it logs `Failed to find LOGIN theme zumi` and shows its built-in pages. After rebuilding the theme, run `docker compose restart keycloak`. A Keycloak that ran before the theme keeps its old `zumi` realm, since `--import-realm` skips a realm that exists: set the login theme to `zumi` under Realm settings → Themes, or drop the `keycloak` schema so the realm, with its password rule and client names, is imported again.
 - `verify` runs `verify.py` against the running Keycloak. It creates a throwaway user, signs in as `zumi-app` through the real login page with PKCE, exchanges the token as `zumi-channel` and then as `zumi-harness`, gets a `zumi-channel` service-account token, checks every token's audience, caller and user, and deletes the user.
 - The admin console is at `http://localhost:8180/admin`, with `KEYCLOAK_ADMIN_USERNAME` and `KEYCLOAK_ADMIN_PASSWORD` from `.env`.
 
@@ -22,7 +26,7 @@ pnpm exec nx run keycloak:verify
 
 ## The realm
 
-`zumi` allows sign-up with an email as the username, password reset and remember-me. Access tokens last 5 minutes. Offline sessions, for apps that stay signed in, last 30 days idle.
+`zumi` allows sign-up with an email as the username, password reset and remember-me. Passwords need at least 8 characters (`length(8)`). Access tokens last 5 minutes. Offline sessions, for apps that stay signed in, last 30 days idle.
 
 | Client            | Kind                                     | Used by                    | Can                                                           |
 | ----------------- | ---------------------------------------- | -------------------------- | ------------------------------------------------------------- |
@@ -31,6 +35,7 @@ pnpm exec nx run keycloak:verify
 | `zumi-harness`    | confidential, service account            | the Zumi harness           | exchange a user's harness token for one for `zumi-connectors` |
 | `zumi-connectors` | audience only                            | the connectors MCP service | nothing; tokens are issued for it                             |
 
+- **Login pages.** The realm's login theme is `zumi`. The pages show the name of the client the user signs in to, so `zumi-app` has the Name "Zumi". See `apps/keycloak-theme/README.md`.
 - **Redirects.** `zumi-app` redirects to `zumi://auth/callback` (the app's deep link) or `http://127.0.0.1/callback` on any port (a native app's loopback listener, as RFC 8252 allows). It allows no browser origins.
 - **Audiences.** Each audience comes from a client scope holding an audience mapper: `zumi-channel-audience` on `zumi-app`, `zumi-harness-audience` on `zumi-channel`, and `zumi-connectors-audience` on `zumi-harness`. Keycloak's standard token exchange only issues audiences the requesting client's scopes grant, so the channel service can't get a connectors token.
 - **User claims.** The user profile adds `zoneinfo` (an IANA time zone) and `country` (ISO 3166-1 alpha-2) next to the built-in `locale`. The `profile` and `address` scopes put them in tokens as the standard OIDC claims `zoneinfo`, `locale` and `address.country`.
