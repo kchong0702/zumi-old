@@ -440,6 +440,7 @@
     "containerId": "ff2866d5-ba95-4ccb-b63a-26ab9e1a5f84"
   },
   "requiredCredentials": ["password"],
+  "passwordPolicy": "length(8)",
   "otpPolicyType": "totp",
   "otpPolicyAlgorithm": "HmacSHA1",
   "otpPolicyInitialCounter": 0,
@@ -820,7 +821,7 @@
     {
       "id": "caff3cac-907a-4972-9214-902950d98d4f",
       "clientId": "zumi-app",
-      "name": "Zumi app",
+      "name": "Zumi",
       "surrogateAuthRequired": false,
       "enabled": true,
       "alwaysDisplayInConsole": false,
@@ -1787,6 +1788,7 @@
     "strictTransportSecurity": "max-age=31536000; includeSubDomains"
   },
   "smtpServer": {},
+  "loginTheme": "zumi",
   "eventsEnabled": false,
   "eventsListeners": ["jboss-logging"],
   "enabledEventTypes": [],
