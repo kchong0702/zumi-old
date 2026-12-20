@@ -13,8 +13,10 @@ from ag_ui.core.token_usage import (
 from langchain_core.callbacks import AsyncCallbackHandler
 from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, LLMResult
-from langgraph.errors import GraphRecursionError
+from langgraph.errors import GraphRecursionError, is_invalid_resume
 
+from src.agents.sothoth.errors import PlansRefused
+from src.agents.sothoth.spend_limit_middleware import tool_provider
 from src.infrastructure.persistence import ModelUsage, RunErrorCode, ToolUsage
 
 
@@ -22,15 +24,6 @@ def _label(metadata: Mapping[str, object] | None, key: str) -> str | None:
     """A callback's run metadata label, such as ls_model_name, when it is set"""
     value = (metadata or {}).get(key)
     return value if isinstance(value, str) else None
-
-
-def _provider(artifact: object) -> str | None:
-    """The provider an MCP tool's artifact names in its structured content"""
-    if not isinstance(artifact, Mapping):
-        return None
-    content = artifact.get("structured_content")
-    provider = content.get("provider") if isinstance(content, Mapping) else None
-    return provider if isinstance(provider, str) else None
 
 
 class RunUsage(AsyncCallbackHandler):
@@ -137,7 +130,7 @@ class RunUsage(AsyncCallbackHandler):
         message = output if isinstance(output, ToolMessage) else None
         self._count_tool(
             run_id,
-            _provider(message.artifact) if message is not None else None,
+            tool_provider(message.artifact) if message is not None else None,
             message is not None and message.status == "error",
         )
 
@@ -185,6 +178,10 @@ class RunUsage(AsyncCallbackHandler):
         error = self._error
         if isinstance(error, GraphRecursionError):
             return RunErrorCode.recursion_limit
+        if isinstance(error, PlansRefused):
+            return RunErrorCode.plan_refused
+        if error is not None and is_invalid_resume(error):
+            return RunErrorCode.invalid_resume
         if error is not None and any(
             isinstance(cause, TimeoutError | httpx.TimeoutException)
             for cause in (error, error.__cause__)

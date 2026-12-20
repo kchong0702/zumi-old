@@ -1,3 +1,5 @@
+import asyncio
+import hashlib
 import time
 from collections.abc import AsyncGenerator
 from contextlib import suppress
@@ -12,10 +14,11 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
 from src.clients.errors import (
     RunTokenRefused,
     RunTokenUnavailable,
+    UploadUnreadable,
     WikiAccessUnavailable,
 )
 from src.clients.keycloak import IssuedToken, client_token, exchange_token
-from src.core.config import AuthSettings, McpHubSettings
+from src.core.config import AuthSettings, McpHubSettings, ZumiApiSettings
 
 _REFUSALS = {
     "agent_access_ended": "Agents may no longer act for this user",
@@ -63,11 +66,21 @@ class WikiAccess(BaseModel):
     """Seconds until the token expires"""
 
 
+class StoredSource(BaseModel):
+    model_config = ConfigDict(
+        extra="ignore", frozen=True, use_attribute_docstrings=True
+    )
+
+    url: str
+    """The Zumi API's link to the raw file, which only its owner can open"""
+
+
 class ZumiApi:
     def __init__(
         self,
         api_url: str,
         hub: McpHubSettings,
+        settings: ZumiApiSettings,
         auth: AuthSettings,
         client_secret: SecretStr,
     ) -> None:
@@ -78,6 +91,9 @@ class ZumiApi:
 
         self._hub = hub
         """The audience to register runs as and the timeout"""
+
+        self._settings = settings
+        """How often to try registering a run"""
 
         self.renew_before_s = hub.renew_before_s
         """How long before a token expires that it is fetched again"""
@@ -115,31 +131,43 @@ class ZumiApi:
         return {"Authorization": f"Bearer {self._harness_token.access_token}"}
 
     async def register_run(self, run_id: str, agent: str, access_token: str) -> bool:
-        """Registers the run on agent as the caller with access_token; logs a failure and
-        returns whether it registered"""
-        try:
-            token = await exchange_token(
-                self._auth,
-                self._client_secret,
-                access_token,
-                self._hub.audience,
-                self._hub.timeout_s,
-            )
-            async with httpx.AsyncClient(timeout=self._hub.timeout_s) as client:
-                response = await client.put(
-                    self._run_url(run_id),
-                    headers={"Authorization": f"Bearer {token}"},
-                    json={"agent": agent},
+        """Registers the run on agent as the caller with access_token, trying again
+        after a network error or a 5xx answer up to register_attempts times; logs each
+        failure and returns whether it registered"""
+        for attempt in range(self._settings.register_attempts):
+            if attempt:
+                await asyncio.sleep(self._settings.register_backoff_s)
+            try:
+                token = await exchange_token(
+                    self._auth,
+                    self._client_secret,
+                    access_token,
+                    self._hub.audience,
+                    self._hub.timeout_s,
                 )
-            response.raise_for_status()
-        except (httpx.HTTPError, ValidationError):
-            structlog.stdlib.get_logger().warning(
-                "the run runs without the hub's tools: registering it failed",
-                run_id=run_id,
-                exc_info=True,
-            )
-            return False
-        return True
+                async with httpx.AsyncClient(timeout=self._hub.timeout_s) as client:
+                    response = await client.put(
+                        self._run_url(run_id),
+                        headers={"Authorization": f"Bearer {token}"},
+                        json={"agent": agent},
+                    )
+                response.raise_for_status()
+            except (httpx.HTTPError, ValidationError) as error:
+                structlog.stdlib.get_logger().warning(
+                    "registering the run failed",
+                    run_id=run_id,
+                    attempt=attempt + 1,
+                    exc_info=True,
+                )
+                if not (
+                    isinstance(error, httpx.TransportError)
+                    or isinstance(error, httpx.HTTPStatusError)
+                    and error.response.is_server_error
+                ):
+                    return False
+            else:
+                return True
+        return False
 
     async def run_token(self, run_id: str, user_id: UUID) -> RunToken:
         """A new run token for user_id's run; raises RunTokenRefused when the Zumi API
@@ -179,6 +207,88 @@ class ZumiApi:
             raise WikiAccessUnavailable(
                 "This run's wiki token could not be fetched"
             ) from error
+
+    async def store_source(
+        self,
+        run_id: str,
+        user_id: UUID,
+        sha256: str,
+        media_type: str,
+        content: bytes,
+        from_user: bool,
+    ) -> str | None:
+        """Keeps a raw source file for user_id's run by its SHA-256 and returns its
+        link; logs a failure and returns None"""
+        try:
+            async with httpx.AsyncClient(timeout=self._hub.timeout_s) as client:
+                response = await client.put(
+                    f"{self._api_url}/api/sources/{sha256}",
+                    headers={
+                        **await self._harness_bearer(),
+                        "Run-Id": run_id,
+                        "User-Id": str(user_id),
+                        "Source-Origin": "user" if from_user else "web",
+                        "Content-Type": media_type or "application/octet-stream",
+                    },
+                    content=content,
+                )
+            response.raise_for_status()
+            return StoredSource.model_validate_json(response.content).url
+        except (httpx.HTTPError, ValidationError):
+            structlog.stdlib.get_logger().warning(
+                "the source's raw file was not kept", run_id=run_id, exc_info=True
+            )
+            return None
+
+    async def read_upload(
+        self, run_tokens: httpx.Auth, sha256: str, max_bytes: int
+    ) -> tuple[str, bytes]:
+        """The media type and bytes of the file with sha256 that the run's user
+        uploaded, fetched with the run's token; raises UploadUnreadable when the Zumi
+        API won't hand it over, it is bigger than max_bytes or doesn't match sha256"""
+        asset = f"asset:{sha256}"
+        content = bytearray()
+        try:
+            async with (
+                httpx.AsyncClient(
+                    auth=run_tokens, timeout=self._hub.timeout_s
+                ) as client,
+                client.stream(
+                    "GET", f"{self._api_url}/api/uploads/{sha256}"
+                ) as response,
+            ):
+                if response.status_code in (
+                    httpx.codes.FORBIDDEN,
+                    httpx.codes.NOT_FOUND,
+                ):
+                    raise UploadUnreadable(
+                        f"{asset} isn't a file this user uploaded, or it was deleted"
+                    )
+                response.raise_for_status()
+                async for chunk in response.aiter_bytes():
+                    content += chunk
+                    if len(content) > max_bytes:
+                        raise UploadUnreadable(
+                            f"{asset} is bigger than {max_bytes} bytes, the most an "
+                            "uploaded file may be"
+                        )
+                media_type = (
+                    response.headers.get("content-type", "")
+                    .split(";")[0]
+                    .strip()
+                    .lower()
+                )
+        except (RunTokenRefused, RunTokenUnavailable) as error:
+            raise UploadUnreadable(f"{asset} could not be fetched: {error}") from error
+        except httpx.HTTPError as error:
+            raise UploadUnreadable(
+                f"The Zumi API could not hand over {asset}"
+            ) from error
+        if hashlib.sha256(content).hexdigest() != sha256:
+            raise UploadUnreadable(
+                f"The file the Zumi API handed over doesn't match {asset}"
+            )
+        return media_type, bytes(content)
 
     async def end_run(self, run_id: str) -> None:
         """Ends the run, logging a failure"""
@@ -254,6 +364,22 @@ class RunTokenAuth(httpx.Auth):
             )
         return self._wiki
 
+    async def store_source(
+        self, sha256: str, media_type: str, content: bytes, from_user: bool
+    ) -> str | None:
+        """Keeps a raw source file of the run by its SHA-256 and returns its link, none
+        for a run that isn't registered or when it could not be kept"""
+        if not self._registered:
+            return None
+        return await self._api.store_source(
+            self._run_id, self._user_id, sha256, media_type, content, from_user
+        )
+
+    async def read_upload(self, sha256: str, max_bytes: int) -> tuple[str, bytes]:
+        """The media type and bytes of the file with sha256 the run's user uploaded,
+        at most max_bytes; raises UploadUnreadable when it can't be read"""
+        return await self._api.read_upload(self, sha256, max_bytes)
+
     async def scope(self) -> frozenset[str]:
         """The scopes the run's token grants"""
         return frozenset((await self._current(renew=False)).scope.split())
@@ -275,9 +401,12 @@ class RunTokenAuth(httpx.Auth):
 
 
 def zumi_api_client(
-    hub: McpHubSettings, auth: AuthSettings, client_secret: SecretStr | None
+    hub: McpHubSettings,
+    settings: ZumiApiSettings,
+    auth: AuthSettings,
+    client_secret: SecretStr | None,
 ) -> ZumiApi | None:
     """The Zumi API's client, or None when no MCP hub is set"""
     if hub.url is None or hub.api_url is None or client_secret is None:
         return None
-    return ZumiApi(hub.api_url, hub, auth, client_secret)
+    return ZumiApi(hub.api_url, hub, settings, auth, client_secret)

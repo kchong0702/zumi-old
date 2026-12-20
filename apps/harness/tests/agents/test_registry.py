@@ -79,7 +79,9 @@ def test_an_unknown_model_family_is_refused():
 def test_config_toml_lists_agents_as_tables(tmp_path: Path, monkeypatch):
     toml = tmp_path / "config.toml"
     toml.write_text(
-        '[models]\nopenai = ["gpt-6-luna"]\n\n'
+        '[models]\nopenai = ["gpt-6-luna"]\nglm = ["glm-5.3"]\n\n'
+        "[spend.prices.gpt-6-luna]\ninput_usd_per_mtok = 1\noutput_usd_per_mtok = 2\n\n"
+        '[spend.prices."glm-5.3"]\ninput_usd_per_mtok = 1\noutput_usd_per_mtok = 2\n\n'
         '[[agents]]\nname = "greeter"\npath = "src/agents/greeter/profile.yaml"\n'
         'family = "openai"\nmodel = "gpt-6-luna"\n'
     )
